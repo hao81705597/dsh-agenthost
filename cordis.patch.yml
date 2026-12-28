@@ -1,0 +1,4 @@
+# dsh-agenthost: one host row over the current DSH profile.
+- insert:
+    - id: agenthost
+      name: dsh-agenthost

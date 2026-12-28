@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AgentHost",
+    "description": "把任务委派给本机豆包、WorkBuddy 或 WorkBuddy CN：后台线程、查看进度、续聊与取消。"
+  }
+}

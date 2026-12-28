@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AgentHost multi-agent delegation",
+    "description": "Delegate tasks to local Doubao, WorkBuddy, or WorkBuddy CN with background threads, progress checks, follow-ups, and cancellation."
+  }
+}
