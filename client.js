@@ -16,6 +16,71 @@ window.__ModuleLoader__.load({
       { id: 'agenthost-doubao', labelKey: 'provider.doubao', shortKey: 'provider.short.doubao', readoutKey: 'readout.doubao', accent: '#2fb89b' },
     ];
     const I18nContext = React.createContext((key) => key);
+    const usageListeners = new Map();
+
+    function publishUsage(providerId, data) {
+      const listeners = usageListeners.get(providerId);
+      if (!listeners) return;
+      for (const listener of Array.from(listeners)) {
+        try { listener(data); } catch { /* one stale listener must not block others */ }
+      }
+    }
+
+    function subscribeUsage(providerId, listener) {
+      let listeners = usageListeners.get(providerId);
+      if (!listeners) {
+        listeners = new Set();
+        usageListeners.set(providerId, listeners);
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) usageListeners.delete(providerId);
+      };
+    }
+
+    function useLocale(props) {
+      const contextT = React.useContext(I18nContext);
+      return props.t || contextT;
+    }
+
+    // ModelSelect resolves the session's effective model (including the catalog
+    // default) in this same store. Reading only modelSelection.next/lastUsed
+    // misses fresh sessions that inherit an AgentHost model as their default.
+    function useModelDirectory(directory) {
+      const subscribe = useCallback((callback) => (
+        directory && typeof directory.subscribe === 'function'
+          ? directory.subscribe(callback)
+          : () => {}
+      ), [directory]);
+      const getSnapshot = useCallback(() => (
+        directory && typeof directory.getSnapshot === 'function'
+          ? directory.getSnapshot()
+          : null
+      ), [directory]);
+      return React.useSyncExternalStore(subscribe, getSnapshot);
+    }
+
+    function useEffectiveSelection(directory, props) {
+      const snapshot = useModelDirectory(directory);
+      const selection = props.useProjection('modelSelection');
+      if (snapshot && snapshot.current) return snapshot.current;
+      return selection?.next ?? selection?.lastUsed ?? null;
+    }
+
+    function useBackdropDismiss(onClose) {
+      const downOnBackdrop = useRef(false);
+      return {
+        onMouseDown: (event) => {
+          downOnBackdrop.current = event.target === event.currentTarget;
+        },
+        onClick: (event) => {
+          if (!downOnBackdrop.current) return;
+          downOnBackdrop.current = false;
+          if (event.target === event.currentTarget) onClose();
+        },
+      };
+    }
 
     const LOCALE = {
       zh: {
@@ -411,6 +476,12 @@ window.__ModuleLoader__.load({
     function useUsage(providerId, refreshToken) {
       const [state, setState] = useState({ loading: true, data: null, error: false, providerId: null });
       useEffect(() => {
+        if (!providerId) return undefined;
+        return subscribeUsage(providerId, (data) => {
+          setState({ loading: false, data, error: false, providerId });
+        });
+      }, [providerId]);
+      useEffect(() => {
         if (!providerId) {
           setState({ loading: false, data: null, error: false, providerId: null });
           return undefined;
@@ -434,6 +505,7 @@ window.__ModuleLoader__.load({
               if (cancelled) return;
               if (!data || data.ok === false) throw new Error('bad response');
               setState({ loading: false, data, error: false, providerId });
+              publishUsage(providerId, data);
             })
             .catch(() => {
               if (cancelled) return;
@@ -639,12 +711,8 @@ window.__ModuleLoader__.load({
     }
 
     function UsageTrigger(props) {
-      const t = props.t || React.useContext(I18nContext);
-      let selection = null;
-      if (typeof props.useProjection === 'function') {
-        try { selection = props.useProjection('modelSelection'); } catch { selection = null; }
-      }
-      const current = selection?.next ?? selection?.lastUsed ?? null;
+      const t = useLocale(props);
+      const current = useEffectiveSelection(props.directory, props);
       const active = PROVIDERS.find((provider) => provider.id === current?.provider) || null;
       const [refreshToken, setRefreshToken] = useState(0);
       useEffect(() => {
@@ -658,11 +726,15 @@ window.__ModuleLoader__.load({
           fetch(PREWARM_URL, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ provider: active.id, model: current.model }),
+            body: JSON.stringify({
+              provider: active.id,
+              model: current.model,
+              sessionId: typeof props.sessionId === 'string' ? props.sessionId : '',
+            }),
           }).catch(() => {});
-        }, 450);
+        }, 120);
         return () => window.clearTimeout(timer);
-      }, [active?.id, current?.model]);
+      }, [active?.id, current?.model, props.sessionId]);
       const usage = useUsage(active?.id ?? null, refreshToken);
       if (!active) return null;
       const data = usage.providerId === active.id ? usage.data : null;
@@ -697,6 +769,7 @@ window.__ModuleLoader__.load({
       const [providerId, setProviderId] = useState(initialProvider || PROVIDERS[0].id);
       const [refreshToken, setRefreshToken] = useState(0);
       const dialogRef = useRef(null);
+      const backdropHandlers = useBackdropDismiss(onClose);
       const usage = useUsage(providerId, refreshToken);
 
       useEffect(() => {
@@ -737,7 +810,7 @@ window.__ModuleLoader__.load({
       return (
         h('div', {
           className: 'ah-usage-backdrop ah-usage-dialog-backdrop',
-          onMouseDown: (event) => { if (event.target === event.currentTarget) onClose(); },
+          ...backdropHandlers,
         },
         h('div', {
           className: 'ah-usage-dialog',
@@ -776,12 +849,8 @@ window.__ModuleLoader__.load({
     }
 
     function UsageOption(props) {
-      const t = props.t || React.useContext(I18nContext);
-      let selection = null;
-      if (typeof props.useProjection === 'function') {
-        try { selection = props.useProjection('modelSelection'); } catch { selection = null; }
-      }
-      const current = selection?.next ?? selection?.lastUsed ?? null;
+      const t = useLocale(props);
+      const current = useEffectiveSelection(props.directory, props);
       const active = PROVIDERS.find((provider) => provider.id === current?.provider) || null;
       const disabled = props.locked === true;
       return h('button', {
@@ -845,7 +914,15 @@ window.__ModuleLoader__.load({
       const [state, setState] = useState({ loading: true, data: null, error: null, saving: null, saveError: null });
       const [retryToken, setRetryToken] = useState(0);
       const dialogRef = useRef(null);
+      const aliveRef = useRef(true);
+      const saveSeq = useRef(0);
+      const backdropHandlers = useBackdropDismiss(onClose);
       const meta = PROVIDERS.find((provider) => provider.id === providerId) || PROVIDERS[0];
+
+      useEffect(() => {
+        aliveRef.current = true;
+        return () => { aliveRef.current = false; };
+      }, []);
 
       useEffect(() => {
         let cancelled = false;
@@ -902,6 +979,7 @@ window.__ModuleLoader__.load({
 
       const choose = (value) => {
         if (state.saving !== null) return;
+        const request = ++saveSeq.current;
         setState((previous) => ({ ...previous, saving: value === null ? 'default' : value, saveError: null }));
         fetch(CONTEXT_URL, {
           method: 'POST',
@@ -914,9 +992,11 @@ window.__ModuleLoader__.load({
             return data;
           })
           .then((data) => {
+            if (!aliveRef.current || request !== saveSeq.current) return;
             setState((previous) => ({ ...previous, data, saving: null, saveError: null }));
           })
           .catch((error) => {
+            if (!aliveRef.current || request !== saveSeq.current) return;
             setState((previous) => ({ ...previous, saving: null, saveError: error?.message || String(error) }));
           });
       };
@@ -983,7 +1063,7 @@ window.__ModuleLoader__.load({
 
       return h('div', {
         className: 'ah-usage-backdrop ah-usage-dialog-backdrop',
-        onMouseDown: (event) => { if (event.target === event.currentTarget) onClose(); },
+        ...backdropHandlers,
       },
       h('div', {
         className: 'ah-usage-dialog',
@@ -1010,31 +1090,35 @@ window.__ModuleLoader__.load({
     }
 
     function ContextOption(props) {
-      const t = props.t || React.useContext(I18nContext);
-      let selection = null;
-      if (typeof props.useProjection === 'function') {
-        try { selection = props.useProjection('modelSelection'); } catch { selection = null; }
-      }
-      const current = selection?.next ?? selection?.lastUsed ?? null;
+      const t = useLocale(props);
+      const current = useEffectiveSelection(props.directory, props);
       const active = PROVIDERS.find((provider) => provider.id === current?.provider) || null;
+      const contextKey = active ? `${active.id}\u0000${current?.model || ''}` : null;
       const [context, setContext] = useState(null);
       useEffect(() => {
-        if (!active) { setContext(null); return undefined; }
+        setContext(null);
+        if (!active || !contextKey) return undefined;
         let cancelled = false;
+        const key = contextKey;
         const query = new URLSearchParams({ provider: active.id, model: current?.model || '', probe: '0' });
         fetch(`${CONTEXT_URL}?${query.toString()}`)
-          .then((response) => response.json())
-          .then((data) => { if (!cancelled && data?.ok) setContext(data); })
-          .catch(() => {});
+          .then(async (response) => {
+            const data = await response.json().catch(() => null);
+            if (!response.ok || !data?.ok) throw new Error('context request failed');
+            return data;
+          })
+          .then((data) => { if (!cancelled) setContext({ key, data }); })
+          .catch(() => { if (!cancelled) setContext(null); });
         return () => { cancelled = true; };
-      }, [active?.id, current?.model]);
+      }, [contextKey]);
+      const contextData = context && context.key === contextKey ? context.data : null;
 
       const isDoubao = active?.id === 'agenthost-doubao';
       const disabled = props.locked === true || !active || isDoubao;
       let hint = t('context.option.hint');
       if (!active) hint = t('context.option.hintPick');
       else if (isDoubao) hint = t('context.option.hintUnsupported');
-      const valueLabel = isDoubao ? '128K' : (context?.currentValue ? formatContext(context.currentValue) : t('context.option.adjustable'));
+      const valueLabel = isDoubao ? '128K' : (contextData?.currentValue ? formatContext(contextData.currentValue) : t('context.option.adjustable'));
       return h('button', {
         type: 'button',
         role: 'menuitem',
@@ -1059,6 +1143,14 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, LOCALE), 'dsh-agenthost: locale');
       const t = ctx.locale.bind(NS);
+      const directoryFor = (sessionId) => {
+        try {
+          if (!sessionId || !ctx.modelDirectories) return null;
+          return ctx.modelDirectories.directoryFor(sessionId).store;
+        } catch {
+          return null;
+        }
+      };
       ctx.effect(() => {
         const style = document.createElement('style');
         style.id = 'ah-usage-style';
@@ -1071,28 +1163,28 @@ window.__ModuleLoader__.load({
         id: 'agenthost-usage-trigger',
         order: 24,
         locale: NS,
-        inject: () => ({ t }),
+        inject: (sessionId) => ({ t, directory: directoryFor(sessionId) }),
       }, UsageTrigger)), 'dsh-agenthost: usage trigger');
       ctx.effect(() => ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
         name: 'conversation.input.model.options',
         id: 'agenthost-usage-option',
         order: 20,
         locale: NS,
-        inject: () => ({ t }),
+        inject: (sessionId) => ({ t, directory: directoryFor(sessionId) }),
       }, UsageOption)), 'dsh-agenthost: usage option');
       ctx.effect(() => ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
         name: 'conversation.input.model.options',
         id: 'agenthost-context-option',
         order: 21,
         locale: NS,
-        inject: () => ({ t }),
+        inject: (sessionId) => ({ t, directory: directoryFor(sessionId) }),
       }, ContextOption)), 'dsh-agenthost: context option');
       ctx.effect(() => () => { closeUsageDialog(); closeContextDialog(); }, 'dsh-agenthost: dialog cleanup');
     }
 
     return {
       name: 'agenthost',
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'modelDirectories'],
       apply,
     };
   },

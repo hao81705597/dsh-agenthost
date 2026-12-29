@@ -152,7 +152,8 @@ function registerModelRoutes(webCtx, adapter) {
           sendJson(res, 400, { ok: false, error: 'unknown provider' });
           return;
         }
-        const result = await adapter.prewarm(provider, typeof body?.model === 'string' ? body.model : '');
+        const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : null;
+        const result = await adapter.prewarm(provider, typeof body?.model === 'string' ? body.model : '', sessionId);
         sendJson(res, 200, result || { ok: false });
       } catch (error) {
         sendJson(res, 500, { ok: false, error: error?.message || String(error) });
@@ -211,6 +212,13 @@ export function apply(ctx, config = {}) {
     modelAdapter = new AgentHostModelAdapter({
       config: config || {},
       dataDir: manager.dataDir,
+      attachments: () => {
+        try {
+          return typeof ctx.get === 'function' ? ctx.get('attachments') : ctx.attachments;
+        } catch {
+          return undefined;
+        }
+      },
       onCatalog: () => {
         try { ctx.emit?.('llm/adapters-updated'); } catch { /* topology refresh is best effort */ }
       },

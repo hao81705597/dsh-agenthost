@@ -1,6 +1,6 @@
 {
   "name": "dsh-agenthost",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "CodexHost-style agent threads and native model providers for DeepSeek Harness over ACP: use Doubao, WorkBuddy, or WorkBuddy CN directly in the composer, or delegate background threads.",
   "license": "MIT",
   "type": "module",
@@ -24,7 +24,7 @@
     "LICENSE"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": "^0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {

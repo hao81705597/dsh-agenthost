@@ -88,6 +88,8 @@ const config = (extra = {}) => ({ doubaoEntry: fake, keepalive_ms: 60000, idle_t
     const entry = adapter.prewarmed.get('doubao');
     assert.ok(entry?.acp?.isAlive(), 'prewarmed process should be alive');
     const prewarmedAcp = entry.acp;
+    assert.equal(entry.acpSessionId, 'fake-context-session', 'prewarm should create its ACP session ahead of time');
+    assert.ok(entry.optionsRef?.current?.some((item) => item.id === 'model'), 'prewarm should capture session config options');
 
     const first = await collect(adapter, 'prewarm-smoke', [user('u1', 'hello')]);
     assert.match(first, /count=1/);
@@ -104,6 +106,69 @@ const config = (extra = {}) => ({ doubaoEntry: fake, keepalive_ms: 60000, idle_t
 }
 
 {
+  const adapter = new AgentHostModelAdapter({ config: config(), dataDir });
+  try {
+    const result = await adapter.prewarm('agenthost-doubao', 'model-a');
+    assert.equal(result.ok, true);
+    const first = await collect(adapter, 'prewarm-history', [
+      user('u1', 'first'), assistant('a1', 'answer'), user('u2', 'second'),
+    ]);
+    assert.match(first, /count=1/);
+    assert.match(first, /Earlier conversation in this DSH session/);
+    assert.match(first, /Current user message:\nsecond/);
+    console.log('PASS prewarmed fresh session still carries DSH transcript');
+  } finally {
+    adapter.dispose();
+  }
+}
+
+{
+  process.env.FAKE_ACP_INIT_DELAY_MS = '250';
+  const adapter = new AgentHostModelAdapter({ config: config(), dataDir });
+  try {
+    const pending = adapter.prewarm('agenthost-doubao', 'model-a');
+    adapter.dispose();
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'disposed');
+    assert.equal(adapter.prewarmed.size, 0);
+    console.log('PASS dispose stops in-flight prewarm');
+  } finally {
+    delete process.env.FAKE_ACP_INIT_DELAY_MS;
+    adapter.dispose();
+  }
+}
+
+{
+  process.env.FAKE_ACP_INIT_DELAY_MS = '180';
+  const adapter = new AgentHostModelAdapter({ config: config(), dataDir });
+  try {
+    const pending = adapter.prewarm('agenthost-doubao', 'model-a', '');
+    const first = await collect(adapter, 'prewarm-inflight', [user('u1', 'hello')]);
+    const result = await pending;
+    assert.equal(result.ok, true);
+    assert.match(first, /count=1/);
+    assert.equal(adapter.prewarmed.has('doubao'), false, 'in-flight prewarm should be consumed, not left behind');
+    assert.equal(adapter.prewarming.size, 0);
+    assert.ok(adapter.connections.get('prewarm-inflight')?.acp?.isAlive?.());
+
+    const sameSession = await adapter.prewarm('agenthost-doubao', 'model-a', 'prewarm-inflight');
+    assert.equal(sameSession.skipped, 'warm', 'same-session prewarm should skip an active warm connection');
+
+    const newSession = await adapter.prewarm('agenthost-doubao', 'model-a', '');
+    assert.equal(newSession.ok, true);
+    assert.equal(newSession.skipped, undefined, 'a different new session should still prewarm while another session is warm');
+    const second = await collect(adapter, 'prewarm-inflight-2', [user('u1', 'hello')]);
+    assert.match(second, /count=1/);
+    assert.equal(adapter.connections.size, 2);
+    console.log('PASS in-flight prewarm adoption, no duplicate process, scoped warm skip, new-session prewarm');
+  } finally {
+    delete process.env.FAKE_ACP_INIT_DELAY_MS;
+    adapter.dispose();
+  }
+}
+
+{
   const adapter = new AgentHostModelAdapter({ config: config({ prewarm_ms: 150 }), dataDir });
   try {
     const result = await adapter.prewarm('agenthost-doubao', 'model-a');
@@ -113,6 +178,29 @@ const config = (extra = {}) => ({ doubaoEntry: fake, keepalive_ms: 60000, idle_t
     assert.ok(await waitFor(() => !adapter.prewarmed.has('doubao') && !entry.acp.isAlive()), 'unused prewarm process should close after its TTL');
     console.log('PASS unused prewarm process closes after TTL');
   } finally {
+    adapter.dispose();
+  }
+}
+
+{
+  process.env.FAKE_ACP_SCOPED_CONFIG = '1';
+  const adapter = new AgentHostModelAdapter({ config: config(), dataDir });
+  try {
+    const first = await collect(adapter, 'scope-regression', [user('u1', 'first')]);
+    assert.match(first, /sets=0/);
+    await adapter.closeConnection('scope-regression', adapter.connections.get('scope-regression'));
+
+    const prewarmed = await adapter.prewarm('agenthost-doubao', 'model-a', 'scope-regression');
+    assert.equal(prewarmed.ok, true);
+    const second = await collect(adapter, 'scope-regression', [
+      user('u1', 'first'), assistant('a1', 'reply'), user('u2', 'second'),
+    ]);
+    assert.match(second, /model=model-a effort=medium/);
+    assert.match(second, /sets=0/, 'stale prewarm config update must not trigger config changes on the loaded session');
+    assert.doesNotMatch(second, /model=model-b/);
+    console.log('PASS stale config updates from adopted prewarm session are ignored');
+  } finally {
+    delete process.env.FAKE_ACP_SCOPED_CONFIG;
     adapter.dispose();
   }
 }
